@@ -1,0 +1,25 @@
+model:
+  days_per_month: 30.4375
+
+anchors:
+  out_target: 66
+  event60_target: 60
+  event72_target: 72
+
+calibration:
+  weights:
+    out: 1.0
+    event60: 1.0
+    event72: 1.0
+  optimizer:
+    method: L-BFGS-B
+    maxiter: 2000
+  multistart:
+    enabled: true
+    n_starts: 20
+    seed: 123
+  bounds:
+    kB: [0.6, 1.1]
+    kR: [0.2, 0.9]
+    mR: [5.0, 120.0]
+    mB: [3.0, 20.0]

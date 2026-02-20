@@ -1,0 +1,54 @@
+{
+  "inputs_path": "data/interim/inputs_extracted.json",
+  "deaths_vals": [
+    25.0,
+    27.0,
+    29.0,
+    31.0,
+    33.0,
+    35.0
+  ],
+  "weights": {
+    "out": 1.0,
+    "event60": 1.0,
+    "event72": 1.0
+  },
+  "bounds": {
+    "kB": [
+      0.6,
+      3.0
+    ],
+    "kR": [
+      0.6,
+      3.0
+    ],
+    "mB": [
+      3.0,
+      30.0
+    ],
+    "mR": [
+      3.0,
+      120.0
+    ]
+  },
+  "x0": {
+    "kB": 0.5,
+    "kR": 0.5,
+    "mR": 40.0,
+    "mB": 12.0
+  },
+  "cfg": {
+    "multistart": true,
+    "n_starts": 4,
+    "seed": 123,
+    "method": "L-BFGS-B",
+    "maxiter": 2000,
+    "sampling": "lhs"
+  },
+  "top_k": 3,
+  "seasonal_stress_test": false,
+  "d80_min_date": "2026-02-20T00:00:00",
+  "d80_target_date": null,
+  "d80_future_weight": 1.0,
+  "d80_target_weight": 0.0
+}

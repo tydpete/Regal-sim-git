@@ -1,0 +1,7 @@
+{
+  "ts": "2026-02-18T21:45:55Z",
+  "state": "error",
+  "error": "_write_status() got multiple values for argument 'run_dir'",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/tpeterson/regal-sim/regal/sweeps/cli_run.py\", line 85, in main\n    _write_status(run_dir, state=\"starting\", **run_meta)\nTypeError: _write_status() got multiple values for argument 'run_dir'\n",
+  "finished_utc": "2026-02-18T21:45:55Z"
+}

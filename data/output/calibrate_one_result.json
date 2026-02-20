@@ -1,0 +1,39 @@
+{
+  "success": true,
+  "message": "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
+  "objective": 5.1193952908354596e-05,
+  "params": {
+    "kB": 1.1,
+    "kR": 0.9,
+    "mR": 120.0,
+    "mB": 5.706221485999599
+  },
+  "breakdown": {
+    "model_counts": {
+      "out": 30.06491341209768,
+      "event60": 59.667773526996065,
+      "event72": 72.28666891604723
+    },
+    "targets": {
+      "out": 30.0,
+      "event60": 60.0,
+      "event72": 72.0
+    },
+    "residuals": {
+      "out": 0.0021637804032560363,
+      "event60": -0.005537107883398918,
+      "event72": 0.00398151272287824
+    },
+    "sse": 5.1193952908354596e-05
+  },
+  "targets": {
+    "out": 30.0,
+    "event60": 60.0,
+    "event72": 72.0
+  },
+  "anchors": {
+    "out_cutoff": "2024-03-01 00:00:00",
+    "event60_date": "2024-12-15 00:00:00",
+    "event72_date": "2026-01-15 00:00:00"
+  }
+}

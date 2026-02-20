@@ -1,0 +1,8 @@
+@dataclass(frozen=True)
+class SweepConfig:
+    multistart: bool = True
+    n_starts: int = 20
+    seed: int = 123
+    method: str = "L-BFGS-B"
+    maxiter: int = 2000
+    sampling: str = "random"

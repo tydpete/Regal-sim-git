@@ -1,0 +1,60 @@
+{
+  "job_path": "/home/tpeterson/regal-sim/data/output/runs/2026-02-19_161002_dashboard/job.json",
+  "run_dir_path": "/home/tpeterson/regal-sim/data/output/runs/2026-02-19_161002_dashboard",
+  "runs_root_expected": "/home/tpeterson/regal-sim/data/output/runs",
+  "run_dir_under_expected_root": true,
+  "started_utc": "2026-02-19T22:10:03Z",
+  "inputs_path": "/home/tpeterson/regal-sim/data/interim/inputs_extracted.json",
+  "N": 126,
+  "multistart": true,
+  "n_starts": 4,
+  "seed": 123,
+  "sampling": "lhs",
+  "method": "L-BFGS-B",
+  "maxiter": 2000,
+  "top_k": 4,
+  "seasonal_stress_test": false,
+  "deaths_vals": [
+    25.0,
+    27.0,
+    29.0,
+    31.0,
+    33.0,
+    35.0
+  ],
+  "bounds": {
+    "kB": [
+      0.6,
+      3.0
+    ],
+    "kR": [
+      0.6,
+      3.0
+    ],
+    "mB": [
+      3.0,
+      30.0
+    ],
+    "mR": [
+      3.0,
+      120.0
+    ]
+  },
+  "x0": {
+    "kB": 0.5,
+    "kR": 0.5,
+    "mR": 40.0,
+    "mB": 12.0
+  },
+  "weights": {
+    "out": 1.0,
+    "event60": 1.0,
+    "event72": 1.0
+  },
+  "accrual_start": "2021-04-01T00:00:00",
+  "out_cutoff": "2024-03-01T00:00:00",
+  "event60_date": "2024-12-15T00:00:00",
+  "event60_target": 60.0,
+  "event72_date": "2026-01-15T00:00:00",
+  "event72_target": 72.0
+}

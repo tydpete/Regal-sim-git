@@ -1,0 +1,16 @@
+Python: 3.12.3
+Executable: /usr/bin/python3
+
+Site-packages:
+  /usr/local/lib/python3.12/dist-packages
+  /usr/lib/python3/dist-packages
+  /usr/lib/python3.12/dist-packages
+
+sys.path:
+  /home/tpeterson/regal-sim
+  /usr/lib/python312.zip
+  /usr/lib/python3.12
+  /usr/lib/python3.12/lib-dynload
+  /home/tpeterson/.local/lib/python3.12/site-packages
+  /usr/local/lib/python3.12/dist-packages
+  /usr/lib/python3/dist-packages

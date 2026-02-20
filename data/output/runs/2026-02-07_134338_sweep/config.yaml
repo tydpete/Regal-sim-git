@@ -1,0 +1,4 @@
+inputs=data/interim/inputs_extracted.json
+range=[10.0, 50.0, 1.0]
+multistart=True
+n_starts=20

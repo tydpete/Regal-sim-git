@@ -1,0 +1,85 @@
+regal package root: /home/tpeterson/regal-sim/regal
+
+regal/
+  __init__.py
+  runner.py:Zone.Identifier
+  io/
+    serialization.py
+    excel_reader.py
+    schema.py
+    paths.py
+    __pycache__/
+      serialization.cpython-312.pyc
+      schema.cpython-312.pyc
+      paths.cpython-312.pyc
+      excel_reader.cpython-312.pyc
+  model/
+    invert_curve.py
+    hr.py
+    accrual.py
+    __init__.py
+    anchors.py
+    survival.py
+    background_mortality.py
+    seasonality.py
+    survival_floor.py
+    patients.py
+    __pycache__/
+      survival.cpython-312.pyc
+      accrual.cpython-312.pyc
+      seasonality.cpython-312.pyc
+      hr.cpython-312.pyc
+      __init__.cpython-312.pyc
+      invert_curve.cpython-312.pyc
+      survival_floor.cpython-312.pyc
+      patients.cpython-312.pyc
+  utils/
+    logging.py
+  sweeps/
+    runner_back_2_19_26.py
+    cli_run.py
+    runner.py
+    __init__.py
+    runner - Copy.py:Zone.Identifier
+    _init_.py
+    design.py
+    __pycache__/
+      cli_run.cpython-312.pyc
+      runner.cpython-312.pyc
+      __init__.cpython-312.pyc
+  __pycache__/
+    __init__.cpython-312.pyc
+  viz/
+    plots_rev_2_10.py
+    report.py
+    plots.py:Zone.Identifier
+    plots.py
+    plots_rev_2_10 - Copy.py:Zone.Identifier
+    __pycache__/
+      plots.cpython-312.pyc
+      report.cpython-312.pyc
+  app/
+    Home - Copy.py:Zone.Identifier
+    state.py
+    HomeBack_2_19_26.py
+    Home.py
+    pages/
+      1_Load_Inputs.py
+      1_Load_Inputs - Copy.py:Zone.Identifier
+      2_Load_Previous_Sweeps.py
+    __pycache__/
+      state.cpython-312.pyc
+  calibration/
+    objective.py
+    bounds.py
+    optimizers.py
+    results.py
+    objective.py:Zone.Identifier
+    __pycache__/
+      bounds.cpython-312.pyc
+      optimizers.cpython-312.pyc
+      objective.cpython-312.pyc
+      results.cpython-312.pyc
+  config/
+    logging.yaml
+    defaults.yaml
