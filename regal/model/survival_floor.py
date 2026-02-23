@@ -18,6 +18,121 @@ DT_MONTH_DEFAULT = 0.25
 
 
 # ---------------------------------------------------------------------
+# Age → background hazard lookup (SOA 2012 IAM Basic, ANB), ages 45..80
+# ---------------------------------------------------------------------
+# Values are annual qx (probability of death within 1 year).
+# Unisex qx = (male + female) / 2.
+# Convert to constant hazard per month:
+#   mu_month = -ln(1 - qx) / 12
+#
+# NOTE: If you later want a different table (select/ultimate, smoker status, etc.),
+# replace these dicts and keep mu_bg_month_from_avg_age() unchanged.
+
+SOA_2012_IAM_BASIC_QX_MALE_45_80: dict[int, float] = {
+    45: 0.001355,
+    46: 0.001464,
+    47: 0.001615,
+    48: 0.001808,
+    49: 0.002032,
+    50: 0.002285,
+    51: 0.002557,
+    52: 0.002828,
+    53: 0.003088,
+    54: 0.003345,
+    55: 0.003616,
+    56: 0.003922,
+    57: 0.004272,
+    58: 0.004681,
+    59: 0.005146,
+    60: 0.005662,
+    61: 0.006237,
+    62: 0.006854,
+    63: 0.00751,
+    64: 0.00822,
+    65: 0.009007,
+    66: 0.009497,
+    67: 0.010085,
+    68: 0.010787,
+    69: 0.011625,
+    70: 0.012619,
+    71: 0.013798,
+    72: 0.015195,
+    73: 0.016834,
+    74: 0.018733,
+    75: 0.020905,
+    76: 0.023367,
+    77: 0.026155,
+    78: 0.029306,
+    79: 0.032858,
+    80: 0.036927,
+}
+
+SOA_2012_IAM_BASIC_QX_FEMALE_45_80: dict[int, float] = {
+    45: 0.000866,
+    46: 0.000917,
+    47: 0.000983,
+    48: 0.001072,
+    49: 0.001168,
+    50: 0.00129,
+    51: 0.001453,
+    52: 0.001622,
+    53: 0.001792,
+    54: 0.001972,
+    55: 0.002166,
+    56: 0.002393,
+    57: 0.002666,
+    58: 0.003,
+    59: 0.003393,
+    60: 0.003844,
+    61: 0.004352,
+    62: 0.004899,
+    63: 0.005482,
+    64: 0.006118,
+    65: 0.006829,
+    66: 0.007279,
+    67: 0.007821,
+    68: 0.008475,
+    69: 0.009234,
+    70: 0.010083,
+    71: 0.011011,
+    72: 0.01203,
+    73: 0.013154,
+    74: 0.014415,
+    75: 0.015869,
+    76: 0.017555,
+    77: 0.0195,
+    78: 0.021758,
+    79: 0.024412,
+    80: 0.027579,
+}
+
+
+def mu_bg_month_from_avg_age(avg_age: float, *, clip_min: int = 45, clip_max: int = 80) -> float:
+    """Return constant background hazard (1/month) derived from average age.
+
+    avg_age -> nearest int -> clipped to [clip_min, clip_max]
+    unisex qx -> mu_month = -ln(1-qx)/12
+
+    Falls back to MU_BG_MONTH if lookup fails.
+    """
+    try:
+        age_int = int(round(float(avg_age)))
+    except Exception:
+        age_int = 65
+
+    age_int = max(int(clip_min), min(int(clip_max), age_int))
+
+    qx_m = SOA_2012_IAM_BASIC_QX_MALE_45_80.get(age_int)
+    qx_f = SOA_2012_IAM_BASIC_QX_FEMALE_45_80.get(age_int)
+    if qx_m is None or qx_f is None:
+        return float(MU_BG_MONTH)
+
+    qx = 0.5 * (float(qx_m) + float(qx_f))
+    qx = min(max(qx, 0.0), 0.999999)
+    return float(-np.log(1.0 - qx) / 12.0)
+
+
+# ---------------------------------------------------------------------
 # Backwards compatibility
 # ---------------------------------------------------------------------
 def floored_weibull_cdf(

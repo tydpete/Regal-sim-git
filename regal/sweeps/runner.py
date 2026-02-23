@@ -12,6 +12,7 @@ from regal.model.invert_curve import modeled_date_errors_months
 from regal.model.hr import compute_hr_metrics
 from regal.model.survival_floor import (
     bg_cumhaz_for_patients_to_anchor,
+    mu_bg_month_from_avg_age,
     SEASON_AMP_DEFAULT,
     SEASON_PEAK_MONTH_DEFAULT,
     DT_MONTH_DEFAULT,
@@ -38,6 +39,7 @@ def run_deaths66_sweep(
     top_k: int = 1,
     seasonal_stress_test: bool = False,
     seasonality: Dict[str, Any] | None = None,
+    avg_age: float = 65.0,
 ) -> pd.DataFrame:
     """
     For each candidate Deaths@66 value, calibrate (possibly with multistart)
@@ -49,6 +51,11 @@ def run_deaths66_sweep(
       - D80 date
     and enforces a one-sided D80-after-today constraint via the
     'd80_future' weight in the 'weights' dict (if provided).
+
+    avg_age:
+      Used to parameterize the actuarial background mortality floor by setting
+      the background hazard used to precompute bg_cumhaz_* columns on the patient
+      table (used by the objective at the anchor dates).
     """
     patients = build_patients(base_inputs.N, base_inputs.milestones)
 
@@ -64,11 +71,15 @@ def run_deaths66_sweep(
     pars.setdefault("peak_month", SEASON_PEAK_MONTH_DEFAULT)
     pars.setdefault("dt_month", DT_MONTH_DEFAULT)
 
+    # Age-parameterized base background hazard (1/month)
+    mu_base_month = float(mu_bg_month_from_avg_age(float(avg_age)))
+
     # Precompute seasonal background cumulative hazard per patient to each anchor
     patients = patients.copy()
     patients["bg_cumhaz_out"] = bg_cumhaz_for_patients_to_anchor(
         patients["rand_date"],
         anchors["out_cutoff"],
+        mu_base_month=mu_base_month,
         amp=float(pars["amp"]),
         peak_month=int(pars["peak_month"]),
         dt_month=float(pars["dt_month"]),
@@ -76,6 +87,7 @@ def run_deaths66_sweep(
     patients["bg_cumhaz_event60"] = bg_cumhaz_for_patients_to_anchor(
         patients["rand_date"],
         anchors["event60_date"],
+        mu_base_month=mu_base_month,
         amp=float(pars["amp"]),
         peak_month=int(pars["peak_month"]),
         dt_month=float(pars["dt_month"]),
@@ -83,6 +95,7 @@ def run_deaths66_sweep(
     patients["bg_cumhaz_event72"] = bg_cumhaz_for_patients_to_anchor(
         patients["rand_date"],
         anchors["event72_date"],
+        mu_base_month=mu_base_month,
         amp=float(pars["amp"]),
         peak_month=int(pars["peak_month"]),
         dt_month=float(pars["dt_month"]),
@@ -101,7 +114,13 @@ def run_deaths66_sweep(
             "event60": float(base_inputs.event60_target),
             "event72": float(base_inputs.event72_target),
         }
-        run_meta = {"deaths_at_66": float(d66)}
+
+        # run_meta is persisted to each output row via result_to_row()
+        run_meta = {
+            "deaths_at_66": float(d66),
+            "avg_age": float(avg_age),
+            "mu_bg_month": float(mu_base_month),
+        }
 
         # --- calibration results ---
         if cfg.multistart:

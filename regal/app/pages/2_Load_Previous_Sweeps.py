@@ -32,15 +32,18 @@ except Exception:
     build_patients = None
 
 try:
-    from regal.model.invert_curve import calendar_death_curve
+    from regal.model.invert_curve import calendar_death_curve, expected_deaths_by_date
 except Exception:
     calendar_death_curve = None
+    expected_deaths_by_date = None
 
 try:
-    from regal.model.survival_floor import MU_BG_MONTH
+    from regal.model.survival_floor import MU_BG_MONTH, mu_bg_month_from_avg_age
 except Exception:
     MU_BG_MONTH = 0.0006528842140489997  # fallback
 
+    def mu_bg_month_from_avg_age(avg_age: float, **_) -> float:  # type: ignore
+        return float(MU_BG_MONTH)
 
 # -------------------------
 # Page config
@@ -137,16 +140,13 @@ def _sanitize_for_arrow(df: pd.DataFrame) -> pd.DataFrame:
 
         out["stress_test"] = s.map(_to_bool).astype(bool)
 
-    for col in out.columns:
-        if out[col].dtype == object and col != "stress_test":
-            ser = out[col]
-            sample = ser.dropna()
-            if len(sample) == 0:
-                continue
-            types = {type(v) for v in sample.head(500).tolist()}
-            if len(types) > 1:
-                out[col] = ser.astype(str).replace("nan", "")
-
+    # Streamlit's Arrow conversion can choke on nested objects; stringify remaining object cols
+    for c in out.columns:
+        if out[c].dtype == "object":
+            try:
+                out[c] = out[c].astype(str)
+            except Exception:
+                pass
     return out
 
 
@@ -176,6 +176,85 @@ def _align_curve_to_grid(date_src, y_src: np.ndarray, date_tgt) -> np.ndarray:
     idx = np.clip(idx, 0, len(y) - 1)
     return y[idx]
 
+@st.cache_data(show_spinner=False, max_entries=64)
+def _build_3d_surfaces_cached(
+    run_key: str,
+    d66_subset: tuple[float, ...],
+    grid_dates_iso: tuple[str, ...],
+    include_arm: bool,
+    # per-slice params (same order as d66_subset)
+    kB_seq: tuple[float, ...],
+    kR_seq: tuple[float, ...],
+    mB_seq: tuple[float, ...],
+    mR_seq: tuple[float, ...],
+    # model config
+    seasonality_params_json: str,
+    seasonal_stress: bool,
+) -> dict:
+    """
+    Returns dict with keys: Z_total, Z_bat, Z_gps
+    Arrays are shape (len(d66_subset), len(grid_dates_iso)).
+    Cached so UI-only changes (opacity, camera, etc.) don't recompute.
+    """
+    if expected_deaths_by_date is None:
+        return {"Z_total": None, "Z_bat": None, "Z_gps": None}
+
+    seasonality_params = json.loads(seasonality_params_json) if seasonality_params_json else {}
+    x_dates = pd.to_datetime(list(grid_dates_iso))
+    grid_list = list(x_dates.to_pydatetime())
+
+    # Build patients inside cache to keep keying simple and deterministic
+    patients_tmp = build_patients(int(N_TOTAL), milestones).copy()
+    patients_tmp["rand_date"] = pd.to_datetime(patients_tmp["rand_date"], errors="coerce")
+
+    if include_arm and ("arm" in patients_tmp.columns):
+        bat_pat = patients_tmp[patients_tmp["arm"].astype(str) == "BAT"].copy()
+        gps_pat = patients_tmp[patients_tmp["arm"].astype(str) != "BAT"].copy()
+    else:
+        bat_pat = None
+        gps_pat = None
+
+    Z_total = np.full((len(d66_subset), len(x_dates)), np.nan, dtype=float)
+    Z_bat = np.full_like(Z_total, np.nan) if include_arm else None
+    Z_gps = np.full_like(Z_total, np.nan) if include_arm else None
+
+    for i in range(len(d66_subset)):
+        kB_i = float(kB_seq[i]); kR_i = float(kR_seq[i]); mB_i = float(mB_seq[i]); mR_i = float(mR_seq[i])
+
+        Z_total[i, :] = np.asarray(
+            expected_deaths_by_date(
+                patients_tmp,
+                grid_list,
+                kB=kB_i, kR=kR_i, mB=mB_i, mR=mR_i,
+                seasonality=seasonality_params,
+                seasonal_stress_test=seasonal_stress,
+            ),
+            dtype=float,
+        )
+
+        if include_arm and (bat_pat is not None) and (gps_pat is not None):
+            Z_bat[i, :] = np.asarray(
+                expected_deaths_by_date(
+                    bat_pat,
+                    grid_list,
+                    kB=kB_i, kR=kR_i, mB=mB_i, mR=mR_i,
+                    seasonality=seasonality_params,
+                    seasonal_stress_test=seasonal_stress,
+                ),
+                dtype=float,
+            )
+            Z_gps[i, :] = np.asarray(
+                expected_deaths_by_date(
+                    gps_pat,
+                    grid_list,
+                    kB=kB_i, kR=kR_i, mB=mB_i, mR=mR_i,
+                    seasonality=seasonality_params,
+                    seasonal_stress_test=seasonal_stress,
+                ),
+                dtype=float,
+            )
+
+    return {"Z_total": Z_total, "Z_bat": Z_bat, "Z_gps": Z_gps}
 
 def _weibull_survival_with_bg(t_months: np.ndarray, m_median: float, k: float, mu_bg_month: float) -> np.ndarray:
     """
@@ -208,157 +287,132 @@ if not RUNS_ROOT.exists():
     st.error(f"Runs folder not found at: {RUNS_ROOT}")
     st.stop()
 
-run_dirs = [p for p in RUNS_ROOT.iterdir() if p.is_dir()]
-if not run_dirs:
+run_dirs = sorted([p for p in RUNS_ROOT.iterdir() if p.is_dir()], key=lambda p: p.name)
+if len(run_dirs) == 0:
     st.info("No run directories found in data/output/runs.")
     st.stop()
 
-run_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+with st.sidebar:
+    st.header("Run selection")
+    run_dir = st.selectbox("Select run folder", options=run_dirs, index=len(run_dirs) - 1, format_func=lambda p: p.name)
 
-cA, cB, cC = st.columns([2, 1, 1])
-with cA:
-    run_dir = st.selectbox("Select a run directory", options=run_dirs, format_func=lambda p: p.name)
-with cB:
     show_manifest = st.checkbox("Show run_manifest.json", value=False)
-with cC:
-    show_status = st.checkbox("Show status.json", value=False)
 
 manifest_path = run_dir / "run_manifest.json"
-status_path = run_dir / "status.json"
 manifest = _read_json(manifest_path) if manifest_path.exists() else {}
-status = _read_json(status_path) if status_path.exists() else {}
 
-results_file = None
-for cand in [run_dir / "results.parquet", run_dir / "results.csv"]:
-    if cand.exists():
-        results_file = cand
-        break
-if results_file is None:
-    st.error("Could not find results.parquet or results.csv in the selected run directory.")
+if show_manifest:
+    st.markdown("**run_manifest.json**")
+    st.json(manifest)
+
+# Load results (csv or parquet)
+results_parquet = run_dir / "results.parquet"
+results_csv = run_dir / "results.csv"
+if results_parquet.exists():
+    df = _load_df(results_parquet)
+elif results_csv.exists():
+    df = _load_df(results_csv)
+else:
+    st.error("No results.csv or results.parquet found in run folder.")
     st.stop()
 
-with st.expander("Run metadata"):
-    if show_manifest and manifest:
-        st.markdown("**run_manifest.json**")
-        st.json(manifest)
-    if show_status and status:
-        st.markdown("**status.json**")
-        st.json(status)
-
-# -------------------------
-# Load dataframe
-# -------------------------
-df = _load_df(results_file)
-if "objective" not in df.columns and "fun" in df.columns:
-    df = df.copy()
-    df["objective"] = df["fun"]
-
-st.success(f"Loaded {len(df):,} rows and {len(df.columns):,} columns.")
-
-# -------------------------
-# Basin selection
-# -------------------------
-basin_col = None
-if "basin_rank" in df.columns:
-    basin_col = "basin_rank"
-elif "basin_id" in df.columns:
-    basin_col = "basin_id"
+if df is None or len(df) == 0:
+    st.error("Results are empty.")
+    st.stop()
 
 df_plot = df.copy()
-selected_basins: list[int] | None = None
+
+# Basin selection controls (if present)
+basin_col = None
+for c in ["basin_rank", "basin", "basin_id"]:
+    if c in df_plot.columns:
+        basin_col = c
+        break
+
 if basin_col:
-    basin_values = sorted([int(x) for x in pd.Series(df[basin_col]).dropna().unique().tolist()])
-    default_sel = [0] if 0 in basin_values else (basin_values[:1] if basin_values else [])
-    selected_basins = st.multiselect(
-        f"Select {basin_col}(s) to include (applies to all plots/curves)",
-        options=basin_values,
-        default=default_sel,
-    )
-    if selected_basins:
-        df_plot = df[df[basin_col].isin([int(x) for x in selected_basins])].copy()
-    else:
-        df_plot = df.copy()
-        selected_basins = None
+    basins = sorted(pd.Series(df_plot[basin_col]).dropna().unique().tolist())
+    with st.sidebar:
+        st.header("Filters")
+        basin_sel = st.multiselect("Select basins", options=basins, default=basins[:1] if basins else [])
+    if basin_sel:
+        df_plot = df_plot[df_plot[basin_col].isin(basin_sel)].copy()
+else:
+    basin_sel = []
+    with st.sidebar:
+        st.info("No basin column found; basin filtering disabled.")
 
-# Summary
-st.subheader("Run summary (current basin filter applied)")
-uniq = _unique_minima_counts(df_plot)
+st.title("Load Previous Sweeps")
+st.subheader("Sweep summary")
 
-c1, c2, c3, c4 = st.columns(4)
+# Read run metadata for tracking (job.json written by Home.py)
+job_path = run_dir / "job.json"
+job = _read_json(job_path) if job_path.exists() else {}
+avg_age = job.get("avg_age", None)
+mu_bg = None
+if avg_age is not None:
+    try:
+        mu_bg = float(mu_bg_month_from_avg_age(float(avg_age)))
+    except Exception:
+        mu_bg = None
+
+c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 2])
 with c1:
-    st.metric("Deaths@66 points", int(df_plot["deaths_at_66"].nunique()) if "deaths_at_66" in df_plot.columns else 0)
+    st.metric("Rows", int(len(df_plot)))
 with c2:
-    st.metric("Basins in view", int(df_plot[basin_col].nunique()) if basin_col else 0)
+    st.metric("Basins", int(len(df_plot[basin_col].unique())) if basin_col else "—")
 with c3:
-    st.metric("Avg unique minima / D@66", f"{uniq.mean():.2f}" if uniq is not None else "n/a")
+    st.metric("Run folder", run_dir.name)
 with c4:
-    st.metric("Stress test", str(bool(manifest.get("seasonal_stress_test"))) if "seasonal_stress_test" in manifest else "unknown")
+    st.metric("Avg age", f"{int(avg_age)}" if avg_age is not None else "—")
+with c5:
+    st.metric("mu_bg (1/mo)", f"{mu_bg:.6g}" if mu_bg is not None else "—")
+with c6:
+    st.write("Manifest:")
+    st.json(manifest)
 
 st.divider()
 
-# -------------------------
-# Saved run visuals
-# -------------------------
-st.subheader("Saved run visuals (filtered by basin selection)")
+# Objective + params plots (if available)
+st.subheader("Objective / parameter diagnostics")
 
-c1v, c2v = st.columns(2)
-with c1v:
+if line_objective_vs_deaths66 is not None:
     try:
-        if line_objective_vs_deaths66 is None:
-            raise RuntimeError("viz function not available")
-        st.plotly_chart(line_objective_vs_deaths66(df_plot, group_col=basin_col), use_container_width=True)
+        fig = line_objective_vs_deaths66(df_plot)
+        st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info(f"Objective plot unavailable: {e}")
-with c2v:
+
+if line_params_vs_deaths66 is not None:
     try:
-        if line_params_vs_deaths66 is None:
-            raise RuntimeError("viz function not available")
-        st.plotly_chart(line_params_vs_deaths66(df_plot, group_col=basin_col), use_container_width=True)
+        fig = line_params_vs_deaths66(df_plot)
+        st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info(f"Params plot unavailable: {e}")
 
-try:
-    if scatter_residuals is None:
-        raise RuntimeError("viz function not available")
-    st.plotly_chart(scatter_residuals(df_plot, group_col=basin_col), use_container_width=True)
-except Exception as e:
-    st.info(f"Residuals plot unavailable: {e}")
+c_diag1, c_diag2 = st.columns(2)
+with c_diag1:
+    if scatter_residuals is not None:
+        try:
+            fig = scatter_residuals(df_plot)
+            st.plotly_chart(fig, use_container_width=True)
+        except Exception as e:
+            st.info(f"Residual scatter unavailable: {e}")
 
-if "date_80" in df_plot.columns or "d80_date_iso" in df_plot.columns:
-    try:
-        if scatter_d80_vs_deaths is None:
-            raise RuntimeError("viz function not available")
-        st.plotly_chart(scatter_d80_vs_deaths(df_plot, color_col=basin_col or "basin_rank"), use_container_width=True)
-    except Exception as e:
-        st.info(f"D80 plot unavailable: {e}")
-
-st.subheader("MaxHR scatter (filtered by basin selection)")
-if "max_hr" in df_plot.columns and "deaths_at_66" in df_plot.columns:
-    dmh = df_plot.copy()
-    color_arg = basin_col if (basin_col and basin_col in dmh.columns) else None
-    fig_mh = px.scatter(
-        dmh,
-        x="deaths_at_66",
-        y="max_hr",
-        color=color_arg,
-        hover_data=[c for c in ["objective", "kB", "kR", "mB", "mR", "basin_rank", "basin_id", "d80_date_iso"] if c in dmh.columns],
-        title="MaxHR vs Deaths@66",
-    )
-    fig_mh.update_xaxes(title="Deaths@66 (target)")
-    fig_mh.update_yaxes(title="MaxHR")
-    st.plotly_chart(fig_mh, use_container_width=True)
-else:
-    st.info("max_hr column not found in this run output.")
-
-st.divider()
+with c_diag2:
+    if scatter_d80_vs_deaths is not None:
+        try:
+            fig = scatter_d80_vs_deaths(df_plot)
+            st.plotly_chart(fig, use_container_width=True)
+        except Exception as e:
+            st.info(f"D80 scatter unavailable: {e}")
 
 st.subheader("3D scatter: combined (k,m) vs Deaths@66 (filtered by basin selection)")
-try:
-    if scatter3d_combined_km is None:
-        raise RuntimeError("viz function not available")
-    st.plotly_chart(scatter3d_combined_km(df_plot, z_col="deaths_at_66"), use_container_width=True)
-except Exception as e:
-    st.info(f"3D scatter unavailable: {e}")
+if scatter3d_combined_km is not None:
+    try:
+        fig3 = scatter3d_combined_km(df_plot)
+        st.plotly_chart(fig3, use_container_width=True)
+    except Exception as e:
+        st.info(f"3D scatter unavailable: {e}")
 
 st.divider()
 
@@ -418,13 +472,35 @@ FRAC_BAT = 0.5
 P_NR = float(manifest.get("p_nr", 0.20) or 0.20)
 
 # Milestones from inputs
+def _map_abs_to_repo(p: Path) -> Path:
+    """Map captured absolute paths from prior machines into this repo checkout when possible."""
+    try:
+        s = str(p).replace("\\", "/")
+        # Prefer to remap anything that contains "/data/" to REPO_ROOT/data/<rest>
+        marker = "/data/"
+        if marker in s:
+            rel = s.split(marker, 1)[1]  # e.g. "interim/inputs_extracted.json"
+            return (REPO_ROOT / "data" / rel).resolve()
+    except Exception:
+        pass
+    return p
+
 inputs_payload = None
-inputs_path = manifest.get("inputs_path", None)
-if inputs_path:
-    ip = Path(inputs_path)
-    if not ip.is_absolute():
-        ip = (REPO_ROOT / ip).resolve()
-    inputs_payload = _read_json(ip)
+inputs_path_raw = manifest.get("inputs_path", None)
+
+inputs_candidates: list[Path] = []
+if inputs_path_raw:
+    inputs_candidates.append(_map_abs_to_repo(Path(inputs_path_raw)))
+
+# fallbacks (useful if manifest is incomplete)
+inputs_candidates += [
+    run_dir / "inputs.json",
+    REPO_ROOT / "data" / "interim" / "inputs_extracted.json",
+]
+
+inputs_path = next((p for p in inputs_candidates if p.exists()), None)
+if inputs_path is not None:
+    inputs_payload = _read_json(inputs_path)
 
 milestones = None
 if inputs_payload and "milestones" in inputs_payload:
@@ -434,7 +510,10 @@ if inputs_payload and "milestones" in inputs_payload:
         milestones = None
 
 if milestones is None:
-    st.warning("Calendar-time curve needs accrual milestones. Could not read milestones for this run.")
+    st.warning(
+        "Calendar-time curve needs accrual milestones. Could not read milestones for this run. "
+        f"Checked inputs at: {', '.join(str(p) for p in inputs_candidates)}"
+    )
     st.stop()
 
 # Anchors from manifest / inputs
@@ -518,16 +597,56 @@ def _rep_row_for_d66(dv: float) -> dict:
 with tabs[0]:
     st.subheader("Calendar time: survival + enrollment & events")
 
+    extend_months = st.slider(
+        "Extend horizon (months)",
+        min_value=0,
+        max_value=360,
+        value=0,
+        step=6,
+        help="Extends the calendar-time survival curve and the 3D surfaces beyond the default grid.",
+    )
+
+    def _extend_daily_grid(base_dates: pd.Series | pd.DatetimeIndex, extra_months: int) -> pd.DatetimeIndex:
+        base = pd.to_datetime(base_dates)
+        if int(extra_months) <= 0:
+            return pd.DatetimeIndex(base)
+        extra_days = int(round(float(extra_months) * _MONTH_DAYS))
+        end = pd.to_datetime(base.max()) + pd.Timedelta(days=extra_days)
+        return pd.date_range(start=pd.to_datetime(base.min()), end=end, freq="D")
+
+    # Extended grid + total deaths for the selected Deaths@66 solution
+    date_grid_cal_ext = _extend_daily_grid(date_grid_cal, int(extend_months))
+
+    if int(extend_months) > 0 and expected_deaths_by_date is not None:
+        deaths_total_ext = np.asarray(
+            expected_deaths_by_date(
+                patients_tmp,
+                list(date_grid_cal_ext.to_pydatetime()),
+                kB=kB, kR=kR, mB=mB, mR=mR,
+                seasonality=seasonality_params,
+                seasonal_stress_test=seasonal_stress,
+            ),
+            dtype=float,
+        )
+    else:
+        # fall back to the curve returned by calendar_death_curve
+        date_grid_cal_ext = pd.to_datetime(date_grid_cal)
+        deaths_total_ext = np.asarray(deaths_total, dtype=float)
+
+    surv_total_ext = float(N_TOTAL) - deaths_total_ext
+
     # Milestone dates (modeled from selected D@66)
-    event60_model = _modeled_date_for_deaths(date_grid_cal, deaths_total, event60_target_deaths)
-    event72_model = _modeled_date_for_deaths(date_grid_cal, deaths_total, event72_target_deaths)
+    event60_model = _modeled_date_for_deaths(date_grid_cal_ext, deaths_total_ext, event60_target_deaths)
+    event72_model = _modeled_date_for_deaths(date_grid_cal_ext, deaths_total_ext, event72_target_deaths)
     resid60 = _days_residual(event60_model, event60_ref)
     resid72 = _days_residual(event72_model, event72_ref)
 
+    # -------------------------
     # Survival plot (total)
+    # -------------------------
     fig_surv = go.Figure()
     fig_surv.add_trace(go.Scatter(
-        x=date_grid_cal, y=surv_total, mode="lines",
+        x=date_grid_cal_ext, y=surv_total_ext, mode="lines",
         name="Survivors (total)",
         line=dict(width=3),
     ))
@@ -559,11 +678,15 @@ with tabs[0]:
     if event60_model is not None:
         mod_x.append(event60_model)
         mod_y.append(float(N_TOTAL) - float(event60_target_deaths))
-        mod_text.append(f"event60 modeled: {_fmt_date(event60_model)}" + (f" | resid={resid60}d" if resid60 is not None else ""))
+        mod_text.append(
+            f"event60 modeled: {_fmt_date(event60_model)}" + (f" | resid={resid60}d" if resid60 is not None else "")
+        )
     if event72_model is not None:
         mod_x.append(event72_model)
         mod_y.append(float(N_TOTAL) - float(event72_target_deaths))
-        mod_text.append(f"event72 modeled: {_fmt_date(event72_model)}" + (f" | resid={resid72}d" if resid72 is not None else ""))
+        mod_text.append(
+            f"event72 modeled: {_fmt_date(event72_model)}" + (f" | resid={resid72}d" if resid72 is not None else "")
+        )
     if d80_stored is not None:
         mod_x.append(d80_stored)
         mod_y.append(float(N_TOTAL) - float(event80_target_deaths))
@@ -587,29 +710,31 @@ with tabs[0]:
     )
     st.plotly_chart(fig_surv, use_container_width=True)
 
-    # Enrollment + events (2D)
+    # -------------------------
+    # Enrollment and events (2D)
+    # -------------------------
     st.subheader("Enrollment and events vs calendar date (true-to-world)")
 
     show_arm_events = st.checkbox(
-        "Show arm-specific events (orange palette)",
+        "Show arm-specific events (2D)",
         value=False,
-        help="Adds BAT vs GPS expected cumulative deaths. Enrollment remains total only.",
+        help="Adds BAT vs GPS expected cumulative deaths to the 2D chart. Enrollment remains total only.",
     )
 
     enroll_series = pd.to_datetime(enroll_dates).dropna().sort_values().to_numpy(dtype="datetime64[ns]")
-    grid_np = pd.to_datetime(date_grid_cal).to_numpy(dtype="datetime64[ns]")
-    enroll_counts = (enroll_series[:, None] <= grid_np[None, :]).sum(axis=0).astype(float)
+    grid_np = pd.to_datetime(date_grid_cal_ext).to_numpy(dtype="datetime64[ns]")
+    enroll_counts_ext = (enroll_series[:, None] <= grid_np[None, :]).sum(axis=0).astype(float)
 
     fig_ev = go.Figure()
     fig_ev.add_trace(go.Scatter(
-        x=date_grid_cal,
-        y=enroll_counts,
+        x=date_grid_cal_ext,
+        y=enroll_counts_ext,
         mode="lines",
         name="Cumulative enrollment",
     ))
     fig_ev.add_trace(go.Scatter(
-        x=date_grid_cal,
-        y=deaths_total,
+        x=date_grid_cal_ext,
+        y=deaths_total_ext,
         mode="lines",
         name="Expected cumulative deaths",
     ))
@@ -631,27 +756,26 @@ with tabs[0]:
             seasonal_stress_test=seasonal_stress,
         )
 
-        deaths_bat = _align_curve_to_grid(dg_b, np.asarray(d_b, dtype=float), date_grid_cal)
-        deaths_gps = _align_curve_to_grid(dg_g, np.asarray(d_g, dtype=float), date_grid_cal)
+        deaths_bat = _align_curve_to_grid(dg_b, np.asarray(d_b, dtype=float), date_grid_cal_ext)
+        deaths_gps = _align_curve_to_grid(dg_g, np.asarray(d_g, dtype=float), date_grid_cal_ext)
 
-        # Aesthetics: GPS solid, BAT dot. No arm enrollment traces.
         fig_ev.add_trace(go.Scatter(
-            x=date_grid_cal,
+            x=date_grid_cal_ext,
             y=deaths_gps,
             mode="lines",
             name="Deaths (GPS)",
             line=dict(color="darkorange", width=2),
         ))
         fig_ev.add_trace(go.Scatter(
-            x=date_grid_cal,
+            x=date_grid_cal_ext,
             y=deaths_bat,
             mode="lines",
             name="Deaths (BAT)",
             line=dict(color="orange", width=2, dash="dot"),
         ))
 
-        diff = deaths_total - (deaths_bat + deaths_gps)
-        st.caption(f"Additivity check: max |total − (BAT+GPS)| = {float(np.max(np.abs(diff))):.6g}")
+        diff = deaths_total_ext - (deaths_bat + deaths_gps)
+        st.caption(f"Additivity check (2D): max |total − (BAT+GPS)| = {float(np.max(np.abs(diff))):.6g}")
 
     for y_line, label in [
         (event60_target_deaths, "60 deaths"),
@@ -701,16 +825,64 @@ with tabs[0]:
     )
     st.plotly_chart(fig_ev, use_container_width=True)
 
-    # 3D enrollment/events vs calendar time vs D@66
+    # -------------------------
+    # 3D: enrollment/events vs calendar time vs D@66 (as surfaces)
+    # -------------------------
     st.subheader("3D: enrollment + events vs calendar date across Deaths@66")
 
-    max_d66 = st.slider(
-        "Max Deaths@66 curves (3D)",
-        min_value=3,
-        max_value=min(30, len(d66_values)),
-        value=min(10, len(d66_values)),
-        step=1,
-    )
+    c3a, c3b, c3c, c3d = st.columns([1, 1, 1, 1])
+    with c3a:
+        max_d66 = st.slider(
+            "Number of Deaths@66 curves (3D)",
+            min_value=3,
+            max_value=max(3, len(d66_values)),
+            value=min(10, len(d66_values)),
+            step=1,
+            help="Upper bound is the number of Deaths@66 iterations available in this sweep.",
+        )
+    with c3b:
+        include_arm_death_surfaces = st.toggle(
+            "Include arm death surfaces",
+            value=False,
+            help="Adds BAT and GPS death surfaces (no arm accrual surfaces).",
+        )
+    with c3c:
+        accrual_opacity = st.slider(
+            "Accrual surface opacity",
+            min_value=0.02,
+            max_value=0.50,
+            value=0.10,
+            step=0.02,
+            help="Overall accrual surface is intended to be more transparent than the deaths surfaces.",
+        )
+    with c3d:
+        death_op_total = st.slider(
+            "Deaths opacity (Total)",
+            min_value=0.10,
+            max_value=0.95,
+            value=0.65,
+            step=0.05,
+        )
+
+    c3e, c3f = st.columns([1, 1])
+    with c3e:
+        death_op_gps = st.slider(
+            "Deaths opacity (GPS)",
+            min_value=0.05,
+            max_value=0.95,
+            value=min(0.55, float(death_op_total)),
+            step=0.05,
+            disabled=not include_arm_death_surfaces,
+        )
+    with c3f:
+        death_op_bat = st.slider(
+            "Deaths opacity (BAT)",
+            min_value=0.05,
+            max_value=0.95,
+            value=min(0.55, float(death_op_total)),
+            step=0.05,
+            disabled=not include_arm_death_surfaces,
+        )
 
     # choose subset (best objective per D@66 if available)
     if "objective" in df_plot.columns:
@@ -719,115 +891,179 @@ with tabs[0]:
     else:
         d66_subset = d66_values[: int(max_d66)]
 
-    # z extents for reference lines
-    z_min = float(min(d66_subset)) if d66_subset else float(min(d66_values))
-    z_max = float(max(d66_subset)) if d66_subset else float(max(d66_values))
+    # after you build d66_subset and y_d66 and fill Z_* ...
 
-    x_grid = pd.to_datetime(date_grid_cal)
-    y_enroll = enroll_counts.astype(float)
 
-    fig3d = go.Figure()
 
-    # Add per-D@66 traces
-    for dv in d66_subset:
-        rr = _rep_row_for_d66(float(dv))
-        if not rr:
-            continue
 
-        kB_i = float(rr["kB"])
-        mB_i = float(rr["mB"])
-        kR_i = float(rr["kR"])
-        mR_i = float(rr["mR"])
+    if not d66_subset:
+        st.info("No Deaths@66 values available for the 3D view under the current filters.")
+    else:
+        # enforce monotonic Deaths@66 ordering for surface stability
+        y_d66 = np.sort(np.asarray(d66_subset, dtype=float))
+        y_min = float(np.min(y_d66))
+        y_max = float(np.max(y_d66))
 
-        dg_i, deaths_i = calendar_death_curve(
-            patients_tmp,
-            anchors_for_curve,
-            kB=kB_i, kR=kR_i, mB=mB_i, mR=mR_i,
-            seasonality=seasonality_params,
-            seasonal_stress_test=seasonal_stress,
+        x_dates = pd.to_datetime(date_grid_cal_ext)
+        grid_list = list(x_dates.to_pydatetime())
+
+        # Enrollment surface: replicate enrollment curve over all D@66 slices
+        Z_enroll = np.tile(enroll_counts_ext[None, :], (len(y_d66), 1))
+
+
+        # Build param sequences in the same order as y_d66
+        kB_seq, kR_seq, mB_seq, mR_seq = [], [], [], []
+        for dv in y_d66:
+            rr = _rep_row_for_d66(float(dv))
+            kB_seq.append(float(rr["kB"]))
+            kR_seq.append(float(rr["kR"]))
+            mB_seq.append(float(rr["mB"]))
+            mR_seq.append(float(rr["mR"]))
+
+        cache_out = _build_3d_surfaces_cached(
+            run_key=str(run_dir),
+            d66_subset=tuple(float(v) for v in y_d66),
+            grid_dates_iso=tuple(pd.to_datetime(x_dates).strftime("%Y-%m-%d").tolist()),
+            include_arm=bool(include_arm_death_surfaces),
+            kB_seq=tuple(kB_seq),
+            kR_seq=tuple(kR_seq),
+            mB_seq=tuple(mB_seq),
+            mR_seq=tuple(mR_seq),
+            seasonality_params_json=json.dumps(seasonality_params, sort_keys=True),
+            seasonal_stress=bool(seasonal_stress),
         )
-        dg_i = pd.to_datetime(dg_i)
-        deaths_i = np.asarray(deaths_i, dtype=float)
 
-        # Enrollment line at this D@66 (same enrollment curve replicated along z)
-        fig3d.add_trace(go.Scatter3d(
-            x=x_grid,
-            y=y_enroll,
-            z=np.full(len(x_grid), float(dv)),
-            mode="lines",
-            showlegend=False,
-            line=dict(width=2),
-            hoverinfo="skip",
+        Z_total = cache_out["Z_total"]
+        Z_bat = cache_out["Z_bat"]
+        Z_gps = cache_out["Z_gps"]
+
+        # --- surface stabilization ---
+        valid = np.isfinite(Z_total).any(axis=1)
+        y_d66 = y_d66[valid]
+        Z_enroll = Z_enroll[valid, :]
+        Z_total = Z_total[valid, :]
+        if Z_bat is not None:
+            Z_bat = Z_bat[valid, :]
+        if Z_gps is not None:
+            Z_gps = Z_gps[valid, :]
+
+        fig3d = go.Figure()
+
+        fig3d.add_trace(go.Surface(
+            x=x_dates,
+            y=y_d66,
+            z=Z_enroll,
+            opacity=float(accrual_opacity),
+            showscale=False,
+            name="Enrollment surface",
+            hovertemplate="Enroll=%{z:.0f}<br>%{x|%Y-%m-%d}<br>D@66=%{y:g}<extra></extra>",
         ))
 
-        # Deaths line at this D@66
-        fig3d.add_trace(go.Scatter3d(
-            x=dg_i,
-            y=deaths_i,
-            z=np.full(len(dg_i), float(dv)),
-            mode="lines",
-            showlegend=False,
-            line=dict(width=3),
+        fig3d.add_trace(go.Surface(
+            x=x_dates,
+            y=y_d66,
+            z=Z_total,
+            opacity=float(death_op_total),
+            showscale=False,
+            colorscale="Reds",
+            name="Deaths surface (total)",
+            hovertemplate="Deaths=%{z:.1f}<br>%{x|%Y-%m-%d}<br>D@66=%{y:g}<extra></extra>",
         ))
 
-        # Highlight D80
-        idx80 = np.where(deaths_i >= float(event80_target_deaths))[0]
-        if len(idx80) > 0:
-            i0 = int(idx80[0])
-            fig3d.add_trace(go.Scatter3d(
-                x=[dg_i[i0]],
-                y=[float(event80_target_deaths)],
-                z=[float(dv)],
-                mode="markers",
-                marker=dict(size=6, symbol="circle"),
-                showlegend=False,
-                hovertemplate=f"D80 | D@66={float(dv):g}<br>%{{x|%Y-%m-%d}}<extra></extra>",
+        if include_arm_death_surfaces and (Z_bat is not None) and (Z_gps is not None):
+            fig3d.add_trace(go.Surface(
+                x=x_dates,
+                y=y_d66,
+                z=Z_gps,
+                opacity=float(death_op_gps),
+                showscale=False,
+                colorscale="Blues",
+                name="Deaths surface (GPS)",
+                hovertemplate="GPS deaths=%{z:.1f}<br>%{x|%Y-%m-%d}<br>D@66=%{y:g}<extra></extra>",
+            ))
+            fig3d.add_trace(go.Surface(
+                x=x_dates,
+                y=y_d66,
+                z=Z_bat,
+                opacity=float(death_op_bat),
+                showscale=False,
+                colorscale="Greens",
+                name="Deaths surface (BAT)",
+                hovertemplate="BAT deaths=%{z:.1f}<br>%{x|%Y-%m-%d}<br>D@66=%{y:g}<extra></extra>",
             ))
 
-    # event60 / event72 as lines parallel to D@66 axis (using reference/protocol dates)
-    if event60_ref is not None:
-        fig3d.add_trace(go.Scatter3d(
-            x=[event60_ref, event60_ref],
-            y=[float(event60_target_deaths), float(event60_target_deaths)],
-            z=[z_min, z_max],
-            mode="lines",
-            line=dict(width=4, dash="dash"),
-            name="event60",
-        ))
-    if event72_ref is not None:
-        fig3d.add_trace(go.Scatter3d(
-            x=[event72_ref, event72_ref],
-            y=[float(event72_target_deaths), float(event72_target_deaths)],
-            z=[z_min, z_max],
-            mode="lines",
-            line=dict(width=4, dash="dash"),
-            name="event72",
-        ))
+            # D80 markers for each D@66 slice (from total deaths surface)
+            xs80, ys80, zs80 = [], [], []
+            for i in range(len(y_d66)):
+                rowz = Z_total[i, :]
+                if not np.isfinite(rowz).any():
+                    continue
+                idx = np.where(rowz >= float(event80_target_deaths))[0]
+                if len(idx) == 0:
+                    continue
+                j = int(idx[0])
+                xs80.append(x_dates[j])
+                ys80.append(float(y_d66[i]))
+                zs80.append(float(event80_target_deaths))
 
-    # D@66 diagonal at 66-out: x fixed at out_cutoff, y=z=D@66
-    if out_cutoff_ref is not None and d66_subset:
-        zz = np.array(d66_subset, dtype=float)
-        fig3d.add_trace(go.Scatter3d(
-            x=[out_cutoff_ref for _ in zz],
-            y=zz,
-            z=zz,
-            mode="lines+markers",
-            line=dict(width=5),
-            marker=dict(size=3),
-            name="D@66 at 66-out",
-        ))
+            if xs80:
+                fig3d.add_trace(go.Scatter3d(
+                    x=xs80,
+                    y=ys80,
+                    z=zs80,
+                    mode="markers",
+                    marker=dict(size=4),
+                    name="D80 points",
+                    hovertemplate="D80<br>%{x|%Y-%m-%d}<br>D@66=%{y:g}<extra></extra>",
+                ))
 
-    fig3d.update_layout(
-        title="Enrollment + expected deaths vs calendar date across Deaths@66",
-        scene=dict(
-            xaxis_title="Calendar date",
-            yaxis_title="Count (enrollment / deaths)",
-            zaxis_title="Deaths@66",
-        ),
-        legend=dict(orientation="h"),
-        height=650,
-    )
-    st.plotly_chart(fig3d, use_container_width=True)
+
+            # event60 / event72 reference lines (thicker, like D@66 line)
+            if event60_ref is not None:
+                fig3d.add_trace(go.Scatter3d(
+                    x=[event60_ref, event60_ref],
+                    y=[y_min, y_max],
+                    z=[float(event60_target_deaths), float(event60_target_deaths)],
+                    mode="lines",
+                    line=dict(width=7),
+                    name="event60",
+                ))
+            if event72_ref is not None:
+                fig3d.add_trace(go.Scatter3d(
+                    x=[event72_ref, event72_ref],
+                    y=[y_min, y_max],
+                    z=[float(event72_target_deaths), float(event72_target_deaths)],
+                    mode="lines",
+                    line=dict(width=7),
+                    name="event72",
+                ))
+
+            # D@66 diagonal at 66-out: x fixed at out_cutoff, y=D@66, z=D@66 (deaths count)
+            if out_cutoff_ref is not None and len(y_d66) > 0:
+                fig3d.add_trace(go.Scatter3d(
+                    x=[out_cutoff_ref for _ in y_d66],
+                    y=y_d66,
+                    z=y_d66,
+                    mode="lines+markers",
+                    line=dict(width=5),
+                    marker=dict(size=3),
+                    name="D@66 at 66-out",
+                ))
+
+            fig3d.update_layout(
+                title="Enrollment + expected deaths (surfaces) vs calendar date across Deaths@66",
+                scene=dict(
+                    xaxis_title="Calendar date",
+                    yaxis_title="Deaths@66",
+                    zaxis_title="Count (enrollment / deaths)",
+                    aspectmode="data",
+                ),
+                scene_dragmode="orbit",
+                legend=dict(orientation="h"),
+                height=700,
+                uirevision="calendar_3d_surfaces",
+            )
+            st.plotly_chart(fig3d, use_container_width=True)
 
 with tabs[1]:
     st.subheader("Study time: survivor count vs months (protocol dates as vlines)")
@@ -885,8 +1121,8 @@ with tabs[1]:
     st.plotly_chart(fig2, use_container_width=True)
 
 st.divider()
+st.subheader("Raw results table (filtered)")
 
-st.subheader("Raw results table (filtered by basin selection)")
 df_display = _sanitize_for_arrow(df_plot)
 st.dataframe(df_display, use_container_width=True)
 

@@ -96,8 +96,10 @@ with status_box:
             if isinstance(total_steps, int) and total_steps > 0 and isinstance(completed_steps, int):
                 p = min(1.0, max(0.0, completed_steps / float(total_steps)))
                 st.progress(p)
-                st.caption(f"Progress: {completed_steps}/{total_steps} steps completed"
-                           + (f" | currently computing Deaths@66={cur_d66}" if cur_d66 is not None else ""))
+                st.caption(
+                    f"Progress: {completed_steps}/{total_steps} steps completed"
+                    + (f" | currently computing Deaths@66={cur_d66}" if cur_d66 is not None else "")
+                )
 
             with st.expander("status.json"):
                 st.json(status)
@@ -152,6 +154,16 @@ with c5:
     sampling = st.selectbox("Multistart sampling", options=["random", "lhs"], index=1)
 with c6:
     top_k = st.number_input("Keep top-K minima", value=5, min_value=1, step=1)
+
+# NEW: Avg age selector to drive actuarial background hazard
+avg_age = st.slider(
+    "Average patient age (years)",
+    min_value=45,
+    max_value=80,
+    value=65,
+    step=1,
+    help="Used to parameterize background mortality hazard (actuarial) in calibration/sweeps.",
+)
 
 multistart = st.checkbox("Use multistart", value=True)
 seasonal_stress_test = st.checkbox(
@@ -277,6 +289,8 @@ if st.button("Start Sweep (background)"):
         },
         "top_k": int(top_k),
         "seasonal_stress_test": bool(seasonal_stress_test),
+        # NEW: age parameter persisted for provenance + calibration background hazard
+        "avg_age": int(avg_age),
         # D80 constraints passed through to cli_run -> run_deaths66_sweep
         "d80_min_date": d80_min_date.isoformat() if d80_min_date is not None else None,
         "d80_target_date": d80_target_date.isoformat() if d80_target_date is not None else None,
@@ -386,9 +400,15 @@ if df is not None:
 
     if plot_style == "Scatter":
         if "objective" in df_plot.columns:
-            st.plotly_chart(px.scatter(df_plot, x="deaths_at_66", y="objective", color=group_col, title="Objective vs Deaths@66"), use_container_width=True)
+            st.plotly_chart(
+                px.scatter(df_plot, x="deaths_at_66", y="objective", color=group_col, title="Objective vs Deaths@66"),
+                use_container_width=True,
+            )
         if "max_hr" in df_plot.columns:
-            st.plotly_chart(px.scatter(df_plot, x="deaths_at_66", y="max_hr", color=group_col, title="HRmax vs Deaths@66"), use_container_width=True)
+            st.plotly_chart(
+                px.scatter(df_plot, x="deaths_at_66", y="max_hr", color=group_col, title="HRmax vs Deaths@66"),
+                use_container_width=True,
+            )
     else:
         c1p, c2p = st.columns(2)
         with c1p:
@@ -462,7 +482,9 @@ if df is not None:
         ranks0_all = sorted([int(x) for x in df_track["basin_rank"].dropna().unique().tolist()])
         ranks1_all = [r + 1 for r in ranks0_all]
 
-        rank1_pick = st.selectbox("Select basin rank (1 = most probable)", options=ranks1_all, index=0 if ranks1_all else None)
+        rank1_pick = st.selectbox(
+            "Select basin rank (1 = most probable)", options=ranks1_all, index=0 if ranks1_all else None
+        )
         arm_pick = st.selectbox("Arm", options=["BAT", "RESP", "GPS", "COMBINED", "SUM"], index=3)
 
         tmax = st.slider("Surface horizon (months)", min_value=30, max_value=240, value=60, step=6)
@@ -472,10 +494,14 @@ if df is not None:
             rank0 = int(rank1_pick) - 1
 
             deaths_all = sorted([float(x) for x in df_track["deaths_at_66"].dropna().unique().tolist()])
-            deaths_rank = sorted([float(x) for x in df_track[df_track["basin_rank"] == rank0]["deaths_at_66"].dropna().unique().tolist()])
+            deaths_rank = sorted(
+                [float(x) for x in df_track[df_track["basin_rank"] == rank0]["deaths_at_66"].dropna().unique().tolist()]
+            )
             if deaths_all:
                 coverage = len(deaths_rank) / max(1, len(deaths_all))
-                st.caption(f"Rank {rank1_pick} coverage across Deaths@66: {coverage:.1%}  ({len(deaths_rank)}/{len(deaths_all)} points)")
+                st.caption(
+                    f"Rank {rank1_pick} coverage across Deaths@66: {coverage:.1%}  ({len(deaths_rank)}/{len(deaths_all)} points)"
+                )
 
             st.plotly_chart(
                 survival_surface_for_basin(

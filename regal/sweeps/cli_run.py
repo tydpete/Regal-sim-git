@@ -69,6 +69,7 @@ def main():
 
     try:
         job: Dict[str, Any] = json.loads(job_path.read_text())
+        avg_age = _safe_float(job.get("avg_age", 65.0), 65.0)
 
         # IMPORTANT: don't use key name 'run_dir' here; it conflicts with _write_status(run_dir, ...)
         run_meta: Dict[str, Any] = {
@@ -81,80 +82,55 @@ def main():
 
         _write_status(run_dir, state="starting", **run_meta)
 
-        inputs_path = Path(job["inputs_path"])
-        if not inputs_path.is_absolute():
-            inputs_path = (repo_root / inputs_path).resolve()
+        # Inputs
+        inputs_path = Path(job["inputs_path"]).resolve()
+        inp = RegalInputs.from_dict(read_json(inputs_path))
 
-        inp = RegalInputs.from_dict(read_json(str(inputs_path)))
-
-        cfg = SweepConfig(
-            multistart=bool(job["cfg"]["multistart"]),
-            n_starts=_safe_int(job["cfg"]["n_starts"], 20),
-            seed=_safe_int(job["cfg"]["seed"], 123),
-            method=str(job["cfg"]["method"]),
-            maxiter=_safe_int(job["cfg"]["maxiter"], 2000),
-            sampling=str(job["cfg"]["sampling"]),
-        )
-
+        # D66 grid
         deaths_vals: List[float] = [float(x) for x in job["deaths_vals"]]
-        weights = {k: float(v) for k, v in job["weights"].items()}
-        bounds = {k: (float(v[0]), float(v[1])) for k, v in job["bounds"].items()}
-        x0 = {k: float(v) for k, v in job["x0"].items()}
+
+        # Objective weights (including D80 optional weights)
+        weights = dict(job.get("weights", {}))
+        d80_future_weight = _safe_float(job.get("d80_future_weight", 0.0), 0.0)
+        d80_target_weight = _safe_float(job.get("d80_target_weight", 0.0), 0.0)
+        if d80_future_weight > 0.0:
+            weights["d80_future"] = float(d80_future_weight)
+        if d80_target_weight > 0.0:
+            weights["d80_target"] = float(d80_target_weight)
+
+        # Bounds / x0
+        bounds = job["bounds"]
+        x0 = job["x0"]
+
+        # Sweep config
+        cfgd = job["cfg"]
+        cfg = SweepConfig(
+            multistart=bool(cfgd.get("multistart", True)),
+            n_starts=_safe_int(cfgd.get("n_starts", 20), 20),
+            seed=_safe_int(cfgd.get("seed", 123), 123),
+            method=str(cfgd.get("method", "L-BFGS-B")),
+            maxiter=_safe_int(cfgd.get("maxiter", 2000), 2000),
+            sampling=str(cfgd.get("sampling", "lhs")),
+        )
         top_k = _safe_int(job.get("top_k", 1), 1)
         seasonal_stress_test = bool(job.get("seasonal_stress_test", False))
 
-        # Embed anchor dates/targets directly into manifest (so loader page doesn't chase inputs_path)
-        accrual_start = _iso_or_none(getattr(inp, "accrual_start", None))
-        out_cutoff = _iso_or_none(getattr(inp, "out_cutoff", None))
-        event60_date = _iso_or_none(getattr(inp, "event60_date", None))
-        event72_date = _iso_or_none(getattr(inp, "event72_date", None))
-        event60_target = getattr(inp, "event60_target", None)
-        event72_target = getattr(inp, "event72_target", None)
+        # D80 date constraints
+        d80_min_date = job.get("d80_min_date")
+        d80_target_date = job.get("d80_target_date")
+        if d80_min_date:
+            inp = RegalInputs.from_dict({**inp.to_dict(), "d80_min_date": d80_min_date})
+        if d80_target_date:
+            inp = RegalInputs.from_dict({**inp.to_dict(), "d80_target_date": d80_target_date})
 
-        manifest = {
-            **run_meta,
-            "inputs_path": str(inputs_path),
-            "N": _safe_int(getattr(inp, "N", 0), 0),
-            "multistart": bool(cfg.multistart),
-            "n_starts": int(cfg.n_starts),
-            "seed": int(cfg.seed),
-            "sampling": str(cfg.sampling),
-            "method": str(cfg.method),
-            "maxiter": int(cfg.maxiter),
-            "top_k": int(top_k),
-            "seasonal_stress_test": bool(seasonal_stress_test),
-            "deaths_vals": [float(x) for x in deaths_vals],
-            "bounds": {k: [float(v[0]), float(v[1])] for k, v in bounds.items()},
-            "x0": {k: float(v) for k, v in x0.items()},
-            "weights": {k: float(v) for k, v in weights.items()},
-            # anchors + targets
-            "accrual_start": accrual_start,
-            "out_cutoff": out_cutoff,
-            "event60_date": event60_date,
-            "event60_target": _safe_float(event60_target, 60.0) if event60_target is not None else None,
-            "event72_date": event72_date,
-            "event72_target": _safe_float(event72_target, 72.0) if event72_target is not None else None,
-        }
-        _write_json(run_dir / "run_manifest.json", manifest)
-
-        all_parts: List[pd.DataFrame] = []
-
-        _write_status(
-            run_dir,
-            state="running",
-            mode="seasonal_stress_test" if seasonal_stress_test else "baseline",
-            total_steps=len(deaths_vals),
-            completed_steps=0,
-            current_deaths_at_66=None,
-        )
-
-        for i, d66 in enumerate(deaths_vals, start=1):
+        all_parts = []
+        total_steps = len(deaths_vals)
+        for step_i, d66 in enumerate(deaths_vals, start=1):
             _write_status(
                 run_dir,
                 state="running",
-                mode="seasonal_stress_test" if seasonal_stress_test else "baseline",
-                total_steps=len(deaths_vals),
-                completed_steps=i - 1,
+                total_steps=int(total_steps),
+                completed_steps=int(step_i - 1),
                 current_deaths_at_66=float(d66),
             )
 
@@ -167,38 +143,32 @@ def main():
                 cfg=cfg,
                 top_k=int(top_k),
                 seasonal_stress_test=bool(seasonal_stress_test),
+                avg_age=float(avg_age),
             )
             all_parts.append(df_part)
 
             df_all = pd.concat(all_parts, ignore_index=True)
-            df_all.to_parquet(run_dir / "results.parquet", index=False)
+
+            # write rolling results
             df_all.to_csv(run_dir / "results.csv", index=False)
+            try:
+                df_all.to_parquet(run_dir / "results.parquet", index=False)
+            except Exception:
+                pass
 
-        df_final = pd.concat(all_parts, ignore_index=True)
+        # final status
+        _write_status(run_dir, state="done", total_steps=int(total_steps), completed_steps=int(total_steps))
 
-        fig_dir = run_dir / "figures"
-        fig_dir.mkdir(parents=True, exist_ok=True)
-        export_html_bundle(df_final, fig_dir)
-
-        _write_status(
-            run_dir,
-            state="done",
-            mode="seasonal_stress_test" if seasonal_stress_test else "baseline",
-            total_steps=len(deaths_vals),
-            completed_steps=len(deaths_vals),
-            rows=int(len(df_final)),
-            cols=int(len(df_final.columns)),
-            finished_utc=_utc_ts(),
-        )
+        # optional report bundle
+        try:
+            export_html_bundle(run_dir, df_all)
+        except Exception:
+            pass
 
     except Exception as e:
-        _write_status(
-            run_dir,
-            state="error",
-            error=str(e),
-            traceback=traceback.format_exc(),
-            finished_utc=_utc_ts(),
-        )
+        tb = traceback.format_exc()
+        (run_dir / "stderr.log").write_text(tb)
+        _write_status(run_dir, state="error", error=str(e), traceback=tb)
         raise
 
 
